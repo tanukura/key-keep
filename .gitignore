@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Never commit secret material or local vaults
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+vault.enc.json
+.master.key
+secrets/
+.savage-vault/
+.puppy-board/
+.scratch/
