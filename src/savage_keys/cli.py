@@ -58,7 +58,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-native",
         action="store_true",
-        help="Skip OS native credential manager and use AEAD vault files directly",
+        help="Skip OS native credential manager and use systemd-creds / AEAD vault directly",
+    )
+    parser.add_argument(
+        "--allow-env",
+        action="store_true",
+        help="Allow process environment variables as a fallback lookup source",
+    )
+    parser.add_argument(
+        "--no-master-key-file",
+        action="store_true",
+        help="Refuse co-located .master.key fallback (require env master key, OS keyring, or systemd-creds)",
+    )
+    parser.add_argument(
+        "--require-vetted-aead",
+        action="store_true",
+        help="Require ChaCha20-Poly1305 via `cryptography` (fail instead of stdlib fallback)",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -153,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mc.add_argument("--mount-path", default="/run/secrets")
     p_mc.add_argument("--prefix", default="")
+    p_mc.add_argument("--staging-parent", type=Path, default=None)
     p_mc.add_argument("cmd", nargs=argparse.REMAINDER)
 
     p_k8s = sub.add_parser(
@@ -173,7 +189,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    vault = KeyringVault(service=args.service, use_os_native=not args.no_native)
+    vault = KeyringVault(
+        service=args.service,
+        use_os_native=not args.no_native,
+        allow_env=args.allow_env,
+        allow_master_key_file=not args.no_master_key_file,
+        require_vetted_aead=args.require_vetted_aead,
+    )
 
     if args.command == "backends":
         _emit_json(vault.describe())
@@ -365,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
                 container_mount_path=args.mount_path,
                 mode=args.mode,
                 secret_prefix=args.prefix,
+                staging_parent=args.staging_parent,
             )
         except MissingCredentialError as exc:
             _emit_json({"ok": False, "error": str(exc), "missing_keys": exc.missing_keys})

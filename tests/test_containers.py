@@ -59,6 +59,22 @@ def test_ephemeral_secret_mounts_creates_and_wipes_files(
     assert captured_file is not None and not captured_file.exists()
 
 
+def test_linux_tmpfs_auto_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from savage_keys import containers
+
+    vault = _make_vault(tmp_path, monkeypatch)
+    fake_shm = tmp_path / "dev_shm"
+    fake_shm.mkdir()
+
+    with patch.object(containers, "find_tmpfs_staging_dir", return_value=fake_shm), patch.object(
+        containers, "is_tmpfs_path", side_effect=lambda p: p == fake_shm
+    ):
+        with ephemeral_secret_mounts(["OPENAI_API_KEY"], store=vault) as bundle:
+            assert bundle.staging_backing == "tmpfs"
+            assert bundle.warnings == ()
+            assert bundle.mount_dir.parent == fake_shm
+
+
 def test_mount_keys_to_podman_and_docker_bind_and_engine_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

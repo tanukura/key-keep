@@ -8,6 +8,7 @@ import json
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -183,15 +184,22 @@ def test_scaffold_embed_and_cli_roundtrip(
     manifest = KeyManifest.load(target / "savage-keys.json")
     assert manifest.required_keys == ["OPENAI_API_KEY", "STRIPE_SECRET_KEY"]
 
-    # Verify embedded keys_bridge executes cleanly
+    monkeypatch.setenv("SAVAGE_VAULT_MASTER_KEY", "scaffold-test-master")
     spec = importlib.util.spec_from_file_location("sample_keys_bridge", target / "keys_bridge.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.load_manifest().app_name == "sample-web"
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-test")
-    assert mod.get_secret("OPENAI_API_KEY") == "sk-proj-test"
+    vault = KeyringVault(
+        service="sample-web",
+        os_secrets_dir=tmp_path / "os_sec",
+        shared_vault_dir=tmp_path / "shared_sec",
+        use_os_native=False,
+    )
+    vault.set("OPENAI_API_KEY", "sk-proj-test")
+    with patch.object(mod, "get_vault", return_value=vault):
+        assert mod.get_secret("OPENAI_API_KEY") == "sk-proj-test"
 
     assert cli.main(["backends"]) == 0
     out = json.loads(capsys.readouterr().out)

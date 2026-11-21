@@ -13,9 +13,13 @@ authors = [{ name = "Tanukura" }]
 dependencies = []
 
 [project.optional-dependencies]
+crypto = [
+    "cryptography>=42.0",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
+    "cryptography>=42.0",
 ]
 
 [project.scripts]

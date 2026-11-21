@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -44,6 +45,47 @@ def normalize_container_runtime(runtime: str) -> str:
     return clean
 
 
+def is_tmpfs_path(path: Path) -> bool:
+    """Return True when ``path`` sits on a Linux ``tmpfs``/``ramfs`` mount (via /proc/mounts)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    mounts_file = Path("/proc/mounts")
+    if not mounts_file.is_file():
+        return False
+    target = str(path.resolve(strict=False))
+    best_len = -1
+    best_fstype = ""
+    try:
+        for line in mounts_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mnt_point, fstype = parts[1], parts[2]
+            if (target == mnt_point or target.startswith(mnt_point.rstrip("/") + "/")) and len(
+                mnt_point
+            ) > best_len:
+                best_len = len(mnt_point)
+                best_fstype = fstype
+    except OSError:
+        return False
+    return best_fstype in ("tmpfs", "ramfs")
+
+
+def find_tmpfs_staging_dir() -> Path | None:
+    """Locate a writable RAM-backed ``tmpfs`` staging directory on Linux ($XDG_RUNTIME_DIR or /dev/shm)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    candidates: list[Path] = []
+    xdg_runtime = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if xdg_runtime:
+        candidates.append(Path(xdg_runtime))
+    candidates.append(Path("/dev/shm"))
+    for cand in candidates:
+        if cand.is_dir() and os.access(cand, os.W_OK | os.X_OK) and is_tmpfs_path(cand):
+            return cand
+    return None
+
+
 @dataclass(frozen=True)
 class SecretMountBundle:
     """Active container secret mount layout and ready-to-pass runtime CLI flags."""
@@ -52,6 +94,8 @@ class SecretMountBundle:
     container_mount_path: str
     mounted_keys: tuple[str, ...]
     host_files: dict[str, Path]
+    staging_backing: str = "filesystem"
+    warnings: tuple[str, ...] = ()
 
     def volume_args(self, *, readonly: bool = True) -> list[str]:
         suffix = ":ro" if readonly else ""
@@ -91,11 +135,13 @@ def ephemeral_secret_mounts(
     env_map: Mapping[str, str] | None = None,
     container_mount_path: str = "/run/secrets",
     staging_parent: Path | None = None,
+    prefer_tmpfs: bool = True,
     prompt_if_missing: bool = False,
 ) -> Iterator[SecretMountBundle]:
     """Create temporary ``0o600`` secret files mounted read-only at ``/run/secrets/<KEY>``.
 
-    Automatically overwrites and deletes all temporary secret files on exit.
+    On Linux, automatically stages into RAM-backed ``tmpfs`` (``$XDG_RUNTIME_DIR`` or
+    ``/dev/shm``) when ``staging_parent`` is omitted so plaintext never touches SSD/CoW blocks.
     """
     vault = store or KeyringVault()
     secret_bundle = resolve_secret_bundle(
@@ -104,13 +150,24 @@ def ephemeral_secret_mounts(
         env_map=env_map,
         prompt_if_missing=prompt_if_missing,
     )
-    if staging_parent is not None:
-        staging_parent.mkdir(parents=True, exist_ok=True)
+    chosen_parent = staging_parent
+    if chosen_parent is None and prefer_tmpfs:
+        chosen_parent = find_tmpfs_staging_dir()
+
+    if chosen_parent is not None:
+        chosen_parent.mkdir(parents=True, exist_ok=True)
+
+    backing = "tmpfs" if (chosen_parent is not None and is_tmpfs_path(chosen_parent)) else "filesystem"
+    warnings: list[str] = []
+    if backing != "tmpfs":
+        warnings.append(
+            "Staging mount directory is on non-tmpfs storage; pass a tmpfs/RAM-disk staging_parent on SSD/CoW hosts if zero disk touch is required."
+        )
 
     tmp_root = Path(
         tempfile.mkdtemp(
             prefix="savage-keys-mnt-",
-            dir=str(staging_parent) if staging_parent else None,
+            dir=str(chosen_parent) if chosen_parent else None,
         )
     )
     if os.name == "posix":
@@ -137,6 +194,8 @@ def ephemeral_secret_mounts(
             container_mount_path=container_mount_path.rstrip("/") or "/run/secrets",
             mounted_keys=tuple(host_files.keys()),
             host_files=host_files,
+            staging_backing=backing,
+            warnings=tuple(warnings),
         )
     finally:
         secret_bundle.clear()
@@ -280,7 +339,12 @@ def sync_container_engine_secrets(
     resolved_override: Mapping[str, str] | None = None,
     timeout_sec: float = 20.0,
 ) -> DeliveryResult:
-    """Create/update Podman or Docker engine secrets piped cleanly via ``stdin``."""
+    """Create/update Podman or Docker engine secrets piped cleanly via ``stdin``.
+
+    Note: Podman's default local ``file`` secret driver stores secrets unencrypted
+    on disk under Podman storage; on Linux hosts requiring encryption at rest,
+    prefer ``systemd-creds`` or ``bind-mount`` staged on RAM-backed ``tmpfs``.
+    """
     rt = normalize_container_runtime(runtime)
     if resolved_override is not None:
         secret_bundle = {str(k): str(v) for k, v in resolved_override.items()}

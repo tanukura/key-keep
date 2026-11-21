@@ -1,8 +1,12 @@
-"""Pure-stdlib authenticated encryption (AEAD) file vault.
+"""Authenticated encryption (AEAD) file vault with HKDF-SHA256 key derivation.
 
-Provides per-entry PBKDF2-HMAC-SHA256 key derivation, SHA256-CTR stream
-encryption, and HMAC-SHA256 integrity verification bound to ``service:key`` AAD.
-Never writes plaintext secrets to disk. Compatible with ``~/.savage-vault``.
+Uses vetted ``ChaCha20Poly1305`` from ``cryptography`` when available (install
+via ``savage-keys[crypto]``), with a pure-stdlib ``HMAC-SHA256`` + ``SHA256-CTR``
+AEAD fallback so runtime zero-dependency usage continues to work.
+
+Key derivation uses RFC 5869 HKDF-SHA256 for high-entropy 256-bit vault master
+keys (avoiding unnecessary PBKDF2 cost), while still decrypting legacy PBKDF2
+records produced by earlier vault writers (such as ``~/.savage-vault``).
 """
 
 from __future__ import annotations
@@ -17,9 +21,28 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-PBKDF2_ITERATIONS = 60_000
+LEGACY_PBKDF2_ITERATIONS = 60_000
 
 _VALID_KEY_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,160}$")
+
+
+def _load_chacha20_poly1305():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        return ChaCha20Poly1305
+    except ImportError:
+        return None
+
+
+def active_cipher_info() -> dict[str, Any]:
+    """Return metadata describing the active AEAD cipher & KDF backend."""
+    vetted = _load_chacha20_poly1305() is not None
+    return {
+        "aead": "chacha20-poly1305 (cryptography)" if vetted else "hmac-sha256-ctr (stdlib-fallback)",
+        "vetted_aead": vetted,
+        "kdf": "hkdf-sha256",
+    }
 
 
 def validate_key_name(key: str) -> str:
@@ -44,20 +67,51 @@ def _restrict_file_permissions(path: Path) -> None:
             pass
 
 
-def get_master_key(vault_dir: Path, env_var: str = "SAVAGE_VAULT_MASTER_KEY") -> bytes:
-    """Resolve or lazily initialize the local vault master key."""
+def hkdf_sha256(ikm: bytes, *, salt: bytes, info: bytes, length: int = 64) -> bytes:
+    """RFC 5869 HKDF-SHA256 for high-entropy 256-bit master keys."""
+    prk = hmac.new(salt or (b"\x00" * 32), ikm, hashlib.sha256).digest()
+    okm = bytearray()
+    prev = b""
+    counter = 1
+    while len(okm) < length:
+        prev = hmac.new(prk, prev + info + bytes([counter]), hashlib.sha256).digest()
+        okm.extend(prev)
+        counter += 1
+    return bytes(okm[:length])
+
+
+def get_master_key(
+    vault_dir: Path,
+    env_var: str = "SAVAGE_VAULT_MASTER_KEY",
+    *,
+    allow_key_file: bool = True,
+    create_if_missing: bool = True,
+) -> bytes:
+    """Resolve or lazily initialize the local vault master key.
+
+    Set ``allow_key_file=False`` on headless servers when you refuse a co-located
+    ``.master.key`` file on disk (requiring ``SAVAGE_VAULT_MASTER_KEY`` or an OS/TPM backend).
+    """
     env_key = (os.environ.get(env_var) or "").strip()
     if env_key:
         return hashlib.sha256(env_key.encode("utf-8")).digest()
 
-    vault_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        try:
-            os.chmod(vault_dir, 0o700)
-        except OSError:
-            pass
+    if not allow_key_file:
+        raise RuntimeError(
+            f"Refusing co-located .master.key fallback because allow_key_file=False; "
+            f"set {env_var} or use OS keyring / systemd-creds."
+        )
+
     key_file = vault_dir / ".master.key"
     if not key_file.exists():
+        if not create_if_missing:
+            raise FileNotFoundError(f"Vault master key does not exist at {key_file}")
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(vault_dir, 0o700)
+            except OSError:
+                pass
         tmp = key_file.with_suffix(".tmp")
         tmp.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
         _restrict_file_permissions(tmp)
@@ -80,18 +134,43 @@ def aead_encrypt(
     plaintext: str,
     aad: str,
     *,
-    iterations: int = PBKDF2_ITERATIONS,
-) -> dict[str, str]:
-    """Encrypt ``plaintext`` with authenticated associated data ``aad``."""
+    require_vetted_aead: bool = False,
+) -> dict[str, Any]:
+    """Encrypt ``plaintext`` using HKDF-SHA256 + ChaCha20-Poly1305 (or stdlib fallback)."""
     salt = secrets.token_bytes(16)
-    nonce = secrets.token_bytes(16)
-    derived = hashlib.pbkdf2_hmac("sha256", master, salt, iterations, dklen=64)
-    enc_key, mac_key = derived[:32], derived[32:]
+    aad_bytes = aad.encode("utf-8")
     pt = plaintext.encode("utf-8")
+    chacha_cls = _load_chacha20_poly1305()
+
+    if chacha_cls is not None:
+        nonce = secrets.token_bytes(12)
+        subkey = hkdf_sha256(master, salt=salt, info=aad_bytes, length=32)
+        ct_and_tag = chacha_cls(subkey).encrypt(nonce, pt, aad_bytes)
+        return {
+            "v": 2,
+            "alg": "chacha20-poly1305",
+            "kdf": "hkdf-sha256",
+            "s": base64.b64encode(salt).decode("ascii"),
+            "n": base64.b64encode(nonce).decode("ascii"),
+            "c": base64.b64encode(ct_and_tag).decode("ascii"),
+        }
+
+    if require_vetted_aead:
+        raise RuntimeError(
+            "Vetted AEAD requested (require_vetted_aead=True), but `cryptography` is not installed. "
+            "Install `savage-keys[crypto]`."
+        )
+
+    nonce = secrets.token_bytes(16)
+    derived = hkdf_sha256(master, salt=salt, info=aad_bytes, length=64)
+    enc_key, mac_key = derived[:32], derived[32:]
     stream = _keystream(enc_key, nonce, len(pt))
     ct = bytes(a ^ b for a, b in zip(pt, stream))
-    tag = hmac.new(mac_key, aad.encode("utf-8") + nonce + ct, hashlib.sha256).hexdigest()
+    tag = hmac.new(mac_key, aad_bytes + nonce + ct, hashlib.sha256).hexdigest()
     return {
+        "v": 2,
+        "alg": "hmac-sha256-ctr",
+        "kdf": "hkdf-sha256",
         "s": base64.b64encode(salt).decode("ascii"),
         "n": base64.b64encode(nonce).decode("ascii"),
         "c": base64.b64encode(ct).decode("ascii"),
@@ -99,25 +178,43 @@ def aead_encrypt(
     }
 
 
-def aead_decrypt(
-    master: bytes,
-    record: dict[str, Any],
-    aad: str,
-    *,
-    iterations: int = PBKDF2_ITERATIONS,
-) -> str | None:
-    """Decrypt and authenticate an AEAD record; returns ``None`` on mismatch."""
+def aead_decrypt(master: bytes, record: dict[str, Any], aad: str) -> str | None:
+    """Decrypt and authenticate a v2 (HKDF + ChaCha20-Poly1305/CTR) or legacy v1 record."""
     try:
+        alg = str(record.get("alg") or "hmac-sha256-ctr")
+        kdf = str(record.get("kdf") or "pbkdf2-sha256")
         salt = base64.b64decode(record["s"])
         nonce = base64.b64decode(record["n"])
         ct = base64.b64decode(record["c"])
-        tag = str(record["t"])
-        rec_iters = int(record.get("i") or iterations)
     except Exception:
         return None
-    derived = hashlib.pbkdf2_hmac("sha256", master, salt, rec_iters, dklen=64)
+
+    aad_bytes = aad.encode("utf-8")
+
+    if alg == "chacha20-poly1305":
+        chacha_cls = _load_chacha20_poly1305()
+        if chacha_cls is None:
+            return None
+        try:
+            subkey = hkdf_sha256(master, salt=salt, info=aad_bytes, length=32)
+            pt = chacha_cls(subkey).decrypt(nonce, ct, aad_bytes)
+            return pt.decode("utf-8")
+        except Exception:
+            return None
+
+    try:
+        tag = str(record["t"])
+    except Exception:
+        return None
+
+    if kdf == "hkdf-sha256":
+        derived = hkdf_sha256(master, salt=salt, info=aad_bytes, length=64)
+    else:
+        rec_iters = int(record.get("i") or LEGACY_PBKDF2_ITERATIONS)
+        derived = hashlib.pbkdf2_hmac("sha256", master, salt, rec_iters, dklen=64)
+
     enc_key, mac_key = derived[:32], derived[32:]
-    expected = hmac.new(mac_key, aad.encode("utf-8") + nonce + ct, hashlib.sha256).hexdigest()
+    expected = hmac.new(mac_key, aad_bytes + nonce + ct, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, tag):
         return None
     stream = _keystream(enc_key, nonce, len(ct))
@@ -149,7 +246,13 @@ def list_aead_keys(vault_dir: Path, service: str) -> list[str]:
     return sorted(keys)
 
 
-def read_aead_store(vault_dir: Path, service: str, key: str) -> str | None:
+def read_aead_store(
+    vault_dir: Path,
+    service: str,
+    key: str,
+    *,
+    allow_key_file: bool = True,
+) -> str | None:
     """Read and decrypt ``key`` under ``service`` from ``vault.enc.json``."""
     store_file = vault_dir / "vault.enc.json"
     data = _load_store_json(store_file)
@@ -165,23 +268,43 @@ def read_aead_store(vault_dir: Path, service: str, key: str) -> str | None:
     if not isinstance(rec, dict):
         return None
 
-    master = get_master_key(vault_dir)
+    try:
+        master = get_master_key(
+            vault_dir,
+            allow_key_file=allow_key_file,
+            create_if_missing=False,
+        )
+    except Exception:
+        return None
     return aead_decrypt(master, rec, aad)
 
 
-def write_aead_store(vault_dir: Path, service: str, key: str, value: str) -> bool:
+def write_aead_store(
+    vault_dir: Path,
+    service: str,
+    key: str,
+    value: str,
+    *,
+    allow_key_file: bool = True,
+    require_vetted_aead: bool = False,
+) -> bool:
     """Encrypt and atomically write ``key`` under ``service`` into ``vault.enc.json``."""
     try:
+        master = get_master_key(vault_dir, allow_key_file=allow_key_file, create_if_missing=True)
         vault_dir.mkdir(parents=True, exist_ok=True)
         store_file = vault_dir / "vault.enc.json"
         data = _load_store_json(store_file)
-        master = get_master_key(vault_dir)
         aad = f"{service}:{key}"
         service_bucket = data.get(service)
         if not isinstance(service_bucket, dict):
             service_bucket = {}
             data[service] = service_bucket
-        service_bucket[key] = aead_encrypt(master, value, aad)
+        service_bucket[key] = aead_encrypt(
+            master,
+            value,
+            aad,
+            require_vetted_aead=require_vetted_aead,
+        )
 
         tmp = store_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")

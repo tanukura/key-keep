@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from .aead import active_cipher_info
 
 
 def default_os_secrets_dir(app_name: str = "savage-keys") -> Path:
@@ -264,22 +267,164 @@ def describe_platform_storage(
     service: str = "savage-keys",
     os_secrets_dir: Path | None = None,
     shared_vault_dir: Path | None = None,
-) -> dict[str, str]:
-    """Describe active OS credential manager backend and encrypted vault directories."""
+    systemd_creds_dir: Path | None = None,
+) -> dict[str, object]:
+    """Describe active OS credential backends, AEAD cipher, KDF, and security posture."""
+    cipher = active_cipher_info()
+    sc_bin = shutil.which("systemd-creds")
+    warnings: list[str] = []
+
     if sys.platform == "win32":
         native = "Windows Credential Manager (advapi32)"
     elif sys.platform == "darwin":
         native = "macOS Keychain (security)" if shutil.which("security") else "macOS AEAD Vault"
     else:
-        native = (
-            "Linux SecretService (secret-tool)"
-            if shutil.which("secret-tool")
-            else "Linux XDG AEAD Vault"
+        has_ss = bool(shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+        if has_ss:
+            native = "Linux SecretService (secret-tool)"
+        elif sc_bin:
+            native = "Linux systemd-creds (TPM2/host encrypted credentials)"
+        else:
+            native = "Linux headless AEAD Vault (.master.key fallback)"
+            if not (os.environ.get("SAVAGE_VAULT_MASTER_KEY") or "").strip():
+                warnings.append(
+                    "Headless Linux without SecretService or systemd-creds uses co-located .master.key; "
+                    "consider systemd-creds (TPM2/host binding) or SAVAGE_VAULT_MASTER_KEY."
+                )
+
+    if not cipher["vetted_aead"]:
+        warnings.append(
+            "Using pure-stdlib hmac-sha256-ctr AEAD fallback; install `savage-keys[crypto]` for ChaCha20-Poly1305."
         )
+
     return {
         "platform": sys.platform,
         "service": service,
         "native_backend": native,
+        "aead": cipher["aead"],
+        "vetted_aead": cipher["vetted_aead"],
+        "kdf": cipher["kdf"],
+        "systemd_creds_available": bool(sc_bin),
+        "systemd_creds_dir": str(systemd_creds_dir or default_systemd_creds_dir(service)),
         "os_secrets_dir": str(os_secrets_dir or default_os_secrets_dir(service)),
         "shared_vault_dir": str(shared_vault_dir or default_shared_vault_dir()),
+        "warnings": warnings,
     }
+
+
+def default_systemd_creds_dir(app_name: str = "savage-keys") -> Path:
+    """Return directory storing `systemd-creds` encrypted `.cred` files."""
+    env_dir = (os.environ.get("SAVAGE_SYSTEMD_CREDS_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    clean_app = (app_name or "savage-keys").strip() or "savage-keys"
+    if sys.platform.startswith("linux"):
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        root = Path(xdg) if xdg else Path.home() / ".config"
+    else:
+        root = Path.home() / ".config"
+    return root / clean_app / "credstore.encrypted"
+
+
+def _systemd_cred_slug(service: str, key: str) -> str:
+    raw = f"{service}__{key}".strip()
+    return re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+
+
+def systemd_creds_available() -> bool:
+    """Return True when systemd's `systemd-creds` binary is present (typically Linux)."""
+    return sys.platform.startswith("linux") and bool(shutil.which("systemd-creds"))
+
+
+def systemd_creds_set(
+    service: str,
+    key: str,
+    value: str,
+    *,
+    creds_dir: Path | None = None,
+    with_key: str = "auto",
+) -> bool:
+    """Encrypt ``value`` using `systemd-creds` bound to machine/TPM (`with_key`)."""
+    sc_bin = shutil.which("systemd-creds")
+    if not sys.platform.startswith("linux") or not sc_bin:
+        return False
+    target_dir = creds_dir or default_systemd_creds_dir(service)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    slug = _systemd_cred_slug(service, key)
+    out_file = target_dir / f"{slug}.cred"
+    tmp_file = target_dir / f"{slug}.cred.tmp"
+    cmd = [
+        sc_bin,
+        "encrypt",
+        f"--name={slug}",
+        f"--with-key={with_key}",
+        "-",
+        str(tmp_file),
+    ]
+    proc = subprocess.run(cmd, input=value, capture_output=True, text=True, timeout=10.0, check=False)
+    if proc.returncode != 0:
+        tmp_file.unlink(missing_ok=True)
+        return False
+    try:
+        os.chmod(tmp_file, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_file, out_file)
+    return True
+
+
+def systemd_creds_get(
+    service: str,
+    key: str,
+    *,
+    creds_dir: Path | None = None,
+) -> str | None:
+    """Decrypt a `systemd-creds` encrypted `.cred` file directly to memory via stdout."""
+    sc_bin = shutil.which("systemd-creds")
+    if not sys.platform.startswith("linux") or not sc_bin:
+        return None
+    target_dir = creds_dir or default_systemd_creds_dir(service)
+    slug = _systemd_cred_slug(service, key)
+    cred_file = target_dir / f"{slug}.cred"
+    if not cred_file.is_file():
+        return None
+    proc = subprocess.run(
+        [sc_bin, "decrypt", f"--name={slug}", str(cred_file), "-"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.rstrip("\r\n")
+    return val or None
+
+
+def systemd_creds_delete(
+    service: str,
+    key: str,
+    *,
+    creds_dir: Path | None = None,
+) -> bool:
+    """Delete an encrypted `.cred` file for ``service`` and ``key``."""
+    target_dir = creds_dir or default_systemd_creds_dir(service)
+    cred_file = target_dir / f"{_systemd_cred_slug(service, key)}.cred"
+    if cred_file.is_file():
+        cred_file.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def systemd_creds_list_keys(service: str, *, creds_dir: Path | None = None) -> list[str]:
+    """List key names stored as `.cred` files for ``service`` (never decrypts values)."""
+    target_dir = creds_dir or default_systemd_creds_dir(service)
+    if not target_dir.is_dir():
+        return []
+    prefix = f"{re.sub(r'[^A-Za-z0-9._-]', '_', service.strip())}__"
+    keys: list[str] = []
+    for p in target_dir.glob("*.cred"):
+        stem = p.stem
+        if stem.startswith(prefix):
+            keys.append(stem[len(prefix) :])
+    return sorted(keys)

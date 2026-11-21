@@ -1,12 +1,14 @@
 """API-agnostic OS credential vault, AI governance, hosted transport & scaffolder."""
 
-from .aead import validate_key_name
-from .backends import describe_platform_storage
+from .aead import active_cipher_info, hkdf_sha256, validate_key_name
+from .backends import describe_platform_storage, systemd_creds_available
 from .containers import (
     SecretMountBundle,
     build_k8s_mount_snippet,
     build_k8s_secret_manifest,
     ephemeral_secret_mounts,
+    find_tmpfs_staging_dir,
+    is_tmpfs_path,
     mount_keys_to_container,
     mount_keys_to_kubernetes,
     normalize_container_runtime,
@@ -58,6 +60,7 @@ __all__ = [
     "SecretLookup",
     "SecretStore",
     "StoreResult",
+    "active_cipher_info",
     "authorize_ai_credential_use",
     "build_k8s_mount_snippet",
     "build_k8s_secret_manifest",
@@ -68,6 +71,9 @@ __all__ = [
     "ensure_secret",
     "ephemeral_env",
     "ephemeral_secret_mounts",
+    "find_tmpfs_staging_dir",
+    "hkdf_sha256",
+    "is_tmpfs_path",
     "make_scoped_key_name",
     "mount_keys_to_container",
     "mount_keys_to_kubernetes",
@@ -80,6 +86,7 @@ __all__ = [
     "seal_payload",
     "sign_request_headers",
     "sync_container_engine_secrets",
+    "systemd_creds_available",
     "unseal_payload",
     "validate_hosted_url",
     "validate_key_name",
