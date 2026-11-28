@@ -1,11 +1,19 @@
 """API-agnostic OS credential vault, AI governance, hosted transport & scaffolder."""
 
-from .aead import active_cipher_info, hkdf_sha256, validate_key_name
-from .backends import describe_platform_storage, systemd_creds_available
+from .aead import (
+    MissingCryptoBackendError,
+    VaultError,
+    VaultIntegrityError,
+    active_cipher_info,
+    hkdf_sha256,
+    validate_key_name,
+)
+from .backends import describe_platform_storage, probe_systemd_creds, systemd_creds_available
 from .containers import (
     SecretMountBundle,
     build_k8s_mount_snippet,
     build_k8s_secret_manifest,
+    build_systemd_quadlet_secret_lines,
     ephemeral_secret_mounts,
     find_tmpfs_staging_dir,
     is_tmpfs_path,
@@ -13,13 +21,32 @@ from .containers import (
     mount_keys_to_kubernetes,
     normalize_container_runtime,
     sync_container_engine_secrets,
+    verify_rootless_service_ready,
 )
 from .governance import AIGovernanceDecision, GovernanceViolationError, authorize_ai_credential_use
 from .manifest import KeyManifest, KeySpec
 from .metadata import CredentialPolicy, CredentialPolicyStore, make_scoped_key_name
-from .redaction import REDACTED, redact_mapping, redact_text
+from .profiles import (
+    BankAccountRecord,
+    BankAddress,
+    FinancialVault,
+    PIIProfileRecord,
+    is_valid_aba_checksum,
+    mask_tail,
+    validate_profile_id,
+    validate_routing_number,
+    validate_swift_bic,
+)
+from .redaction import REDACTED, redact_financial_text, redact_mapping, redact_text
 from .scaffold import ScaffoldResult, scaffold_project
-from .store import DEFAULT_SERVICE, KeyringVault, SecretLookup, SecretStore, StoreResult
+from .store import (
+    DEFAULT_SERVICE,
+    KeyringVault,
+    SecretLookup,
+    SecretStore,
+    StoreResult,
+    is_ci_environment,
+)
 from .transport import (
     DeliveryResult,
     deliver_via_https,
@@ -43,27 +70,35 @@ from .workflow import (
 
 __all__ = [
     "AIGovernanceDecision",
+    "BankAccountRecord",
+    "BankAddress",
     "CredentialCheckResult",
     "CredentialPolicy",
     "CredentialPolicyStore",
     "CredentialStatus",
     "DEFAULT_SERVICE",
     "DeliveryResult",
+    "FinancialVault",
     "GovernanceViolationError",
     "KeyManifest",
     "KeySpec",
     "KeyringVault",
     "MissingCredentialError",
+    "MissingCryptoBackendError",
+    "PIIProfileRecord",
     "REDACTED",
     "ScaffoldResult",
     "SecretMountBundle",
     "SecretLookup",
     "SecretStore",
     "StoreResult",
+    "VaultError",
+    "VaultIntegrityError",
     "active_cipher_info",
     "authorize_ai_credential_use",
     "build_k8s_mount_snippet",
     "build_k8s_secret_manifest",
+    "build_systemd_quadlet_secret_lines",
     "check_keys",
     "deliver_via_https",
     "deliver_via_stdin_command",
@@ -73,11 +108,16 @@ __all__ = [
     "ephemeral_secret_mounts",
     "find_tmpfs_staging_dir",
     "hkdf_sha256",
+    "is_ci_environment",
     "is_tmpfs_path",
+    "is_valid_aba_checksum",
     "make_scoped_key_name",
+    "mask_tail",
     "mount_keys_to_container",
     "mount_keys_to_kubernetes",
     "normalize_container_runtime",
+    "probe_systemd_creds",
+    "redact_financial_text",
     "redact_mapping",
     "redact_text",
     "resolve_secret_bundle",
@@ -90,5 +130,9 @@ __all__ = [
     "unseal_payload",
     "validate_hosted_url",
     "validate_key_name",
+    "validate_profile_id",
+    "validate_routing_number",
+    "validate_swift_bic",
     "verify_request_signature",
+    "verify_rootless_service_ready",
 ]

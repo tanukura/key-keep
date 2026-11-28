@@ -188,3 +188,55 @@ def test_mount_keys_to_kubernetes_manifest_and_kubectl_stdin(
     assert base64.b64decode(parsed["data"]["OPENAI_API_KEY"]).decode("utf-8") == "sk-live-secret-container-123"
     assert "sk-live-secret-container-123" not in res.output
     assert base64.b64encode(b"sk-live-secret-container-123").decode("ascii") not in res.output
+
+
+def test_quadlet_secret_lines_and_rootless_service_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from savage_keys import build_systemd_quadlet_secret_lines, cli, verify_rootless_service_ready
+
+    lines = build_systemd_quadlet_secret_lines(
+        {
+            "SERVICE_TLS_KEY": "/run/service/tls.pem",
+            "WEBHOOK_SECRET": "webhook_secret",
+        }
+    )
+    assert lines == [
+        "Secret=service_tls_key,type=mount,target=/run/service/tls.pem,mode=0400",
+        "Secret=webhook_secret,type=mount,target=/run/secrets/webhook_secret,mode=0400",
+    ]
+    env_lines = build_systemd_quadlet_secret_lines(
+        {"WEBHOOK_SECRET": "WEBHOOK_SECRET"},
+        secret_type="env",
+    )
+    assert env_lines == ["Secret=webhook_secret,type=env,target=WEBHOOK_SECRET"]
+
+    monkeypatch.setenv("SAVAGE_VAULT_MASTER_KEY", "rootless-svc-master")
+    strict_vault = KeyringVault(
+        service="my-service",
+        os_secrets_dir=tmp_path / "os_secrets",
+        shared_vault_dir=tmp_path / "shared_vault",
+        use_os_native=False,
+    )
+    ready = verify_rootless_service_ready(store=strict_vault)
+    assert ready["service"] == "my-service"
+    assert ready["strict_flags"] is True
+    assert ready["vetted_aead_available"] is True
+    assert ready["ready"] is True
+
+    # Strict CLI flags --no-master-key-file --require-vetted-aead work cleanly
+    code = cli.main(
+        [
+            "--service",
+            "my-service",
+            "--no-native",
+            "--no-master-key-file",
+            "--require-vetted-aead",
+            "quadlet-secrets",
+            "--map",
+            "SERVICE_TLS_KEY=/run/service/tls.pem",
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Secret=service_tls_key,type=mount,target=/run/service/tls.pem,mode=0400" in out

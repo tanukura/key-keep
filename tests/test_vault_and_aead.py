@@ -175,9 +175,13 @@ def test_vetted_chacha20_hkdf_fallback_and_legacy_pbkdf2_decrypt(tmp_path: Path)
     assert aead_decrypt(master, rec_v2, "svc:K1") == "chacha-secret"
     assert aead_decrypt(master, rec_v2, "wrong:K1") is None
 
-    # 2. Stdlib HMAC-SHA256-CTR + HKDF-SHA256 fallback works seamlessly without cryptography
+    # 2. Strict default rejects missing cryptography; explicit require_vetted_aead=False permits stdlib fallback
+    from savage_keys.aead import MissingCryptoBackendError
+
     with patch("savage_keys.aead._load_chacha20_poly1305", return_value=None):
-        rec_fb = aead_encrypt(master, "stdlib-secret", "svc:K2")
+        with pytest.raises(MissingCryptoBackendError):
+            aead_encrypt(master, "stdlib-secret", "svc:K2")
+        rec_fb = aead_encrypt(master, "stdlib-secret", "svc:K2", require_vetted_aead=False)
         assert rec_fb["alg"] == "hmac-sha256-ctr"
         assert rec_fb["kdf"] == "hkdf-sha256"
         assert aead_decrypt(master, rec_fb, "svc:K2") == "stdlib-secret"
@@ -204,14 +208,18 @@ def test_vetted_chacha20_hkdf_fallback_and_legacy_pbkdf2_decrypt(tmp_path: Path)
 def test_env_does_not_override_stored_key_and_master_key_file_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    for ci_var in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI"):
+        monkeypatch.delenv(ci_var, raising=False)
     monkeypatch.delenv("SAVAGE_VAULT_MASTER_KEY", raising=False)
+
+    # Default fail-closed: no .master.key fallback
     with pytest.raises(RuntimeError):
-        get_master_key(tmp_path / "strict", allow_key_file=False)
+        get_master_key(tmp_path / "strict")
 
     monkeypatch.setenv("SAVAGE_VAULT_MASTER_KEY", "vault-env-master")
     monkeypatch.setenv("MY_API_KEY", "hijacked-env-value")
 
-    # Default KeyringVault has allow_env=False and env_precedence="vault_first"
+    # Outside CI, allow_env=None resolves to False (and defaults are fail-closed)
     vault_strict = KeyringVault(
         service="env-test",
         os_secrets_dir=tmp_path / "os_secrets",
@@ -219,11 +227,41 @@ def test_env_does_not_override_stored_key_and_master_key_file_policy(
         use_os_native=False,
         use_systemd_creds=False,
     )
-    assert vault_strict.allow_env is False
-    assert vault_strict.get("MY_API_KEY") is None  # Env ignored!
+    assert vault_strict.allow_master_key_file is False
+    assert vault_strict.require_vetted_aead is True
+    assert vault_strict.effective_allow_env is False
+    assert vault_strict.get("MY_API_KEY") is None  # Env ignored locally!
+
+    # Inside CI, allow_env=None auto-enables env fallback with vault_first precedence
+    monkeypatch.setenv("CI", "true")
+    vault_ci = KeyringVault(
+        service="env-test",
+        os_secrets_dir=tmp_path / "os_secrets",
+        shared_vault_dir=tmp_path / "shared_vault",
+        use_os_native=False,
+        use_systemd_creds=False,
+    )
+    assert vault_ci.effective_allow_env is True
+    assert vault_ci.lookup("MY_API_KEY").source == "process-env"
+    assert vault_ci.get("MY_API_KEY") == "hijacked-env-value"
+
+    # Explicit allow_env=False (--no-env) overrides CI auto-detection
+    vault_no_env = KeyringVault(
+        service="env-test",
+        os_secrets_dir=tmp_path / "os_secrets",
+        shared_vault_dir=tmp_path / "shared_vault",
+        use_os_native=False,
+        use_systemd_creds=False,
+        allow_env=False,
+    )
+    assert vault_no_env.effective_allow_env is False
+    assert vault_no_env.get("MY_API_KEY") is None
 
     vault_strict.set("MY_API_KEY", "stored-vault-value")
-    # Even when allow_env=True (with default vault_first), stored vault wins over env
+    # Even inside CI or with allow_env=True (vault_first), stored vault wins over env
+    assert vault_ci.get("MY_API_KEY") == "stored-vault-value"
+    assert vault_ci.lookup("MY_API_KEY").source == "os-encrypted-vault:env-test"
+
     vault_opt_in = KeyringVault(
         service="env-test",
         os_secrets_dir=tmp_path / "os_secrets",
@@ -246,10 +284,10 @@ def test_systemd_creds_backend_integration(tmp_path: Path, monkeypatch: pytest.M
     def fake_sc_run(cmd, **kwargs):
         proc = MagicMock()
         if cmd[1] == "encrypt":
-            out_file = Path(cmd[-1])
             name_arg = next(c for c in cmd if c.startswith("--name=")).split("=", 1)[1]
             stored_blobs[name_arg] = kwargs["input"]
-            out_file.write_bytes(b"SYSTEMD-CRED-BLOB")
+            if cmd[-1] != "-":
+                Path(cmd[-1]).write_bytes(b"SYSTEMD-CRED-BLOB")
             proc.returncode = 0
             proc.stdout = ""
         elif cmd[1] == "decrypt":
@@ -284,3 +322,161 @@ def test_systemd_creds_backend_integration(tmp_path: Path, monkeypatch: pytest.M
         assert lookup.source == "systemd-creds:vps-app"
         assert vault.delete("PROD_DB_URL")
         assert not (creds_dir / "vps-app__PROD_DB_URL.cred").exists()
+
+
+def test_missing_cryptography_raises_explicit_error_on_chacha_vault_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from savage_keys import cli
+    from savage_keys.aead import MissingCryptoBackendError
+
+    monkeypatch.setenv("SAVAGE_VAULT_MASTER_KEY", "chacha-read-test")
+    vault = KeyringVault(
+        service="chacha-app",
+        os_secrets_dir=tmp_path / "os_secrets",
+        shared_vault_dir=tmp_path / "shared_vault",
+        use_os_native=False,
+        use_systemd_creds=False,
+        use_shared_vault=False,
+    )
+    res = vault.set("GITHUB_APP_KEY", "pem-secret-body", share_globally=False)
+    assert res.ok
+
+    with patch("savage_keys.aead._load_chacha20_poly1305", return_value=None):
+        with pytest.raises(MissingCryptoBackendError, match="cryptography"):
+            vault.lookup("GITHUB_APP_KEY")
+        with pytest.raises(MissingCryptoBackendError, match="cryptography"):
+            vault.get("GITHUB_APP_KEY")
+
+        with patch("savage_keys.store.default_os_secrets_dir", return_value=tmp_path / "os_secrets"), patch(
+            "savage_keys.store.default_shared_vault_dir", return_value=tmp_path / "shared_vault"
+        ):
+            code = cli.main(
+                [
+                    "--service",
+                    "chacha-app",
+                    "--no-native",
+                    "check",
+                    "--keys",
+                    "GITHUB_APP_KEY",
+                ]
+            )
+            assert code == 2
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["error_type"] == "MissingCryptoBackendError"
+
+
+def test_systemd_creds_rootless_systemd_255_vs_256_and_strict_no_master_key_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from savage_keys import backends
+
+    monkeypatch.delenv("SAVAGE_VAULT_MASTER_KEY", raising=False)
+    creds_dir = tmp_path / "credstore.encrypted"
+
+    # Case A: systemd 255 unprivileged (uid=1000) -> Permission denied, usable=False, set fails loudly (no .master.key)
+    def fake_run_255(cmd, **kwargs):
+        proc = MagicMock()
+        if "--version" in cmd:
+            proc.returncode = 0
+            proc.stdout = "systemd 255 (255.4-1ubuntu8.4)"
+            proc.stderr = ""
+        elif "encrypt" in cmd:
+            proc.returncode = 1
+            proc.stdout = ""
+            proc.stderr = "Failed to determine local credential host secret: Permission denied."
+        else:
+            proc.returncode = 1
+            proc.stdout = ""
+            proc.stderr = ""
+        return proc
+
+    with patch.object(backends.sys, "platform", "linux"), patch.object(
+        backends, "_is_unprivileged_user", return_value=True
+    ), patch.object(
+        backends.shutil, "which", side_effect=lambda name: "/usr/bin/systemd-creds" if name == "systemd-creds" else None
+    ), patch.object(backends.subprocess, "run", side_effect=fake_run_255):
+        probe = backends.probe_systemd_creds()
+        assert probe["available"] is True
+        assert probe["usable"] is False
+        assert probe["version"] == 255
+        assert probe["user_mode"] is False
+        assert "Permission denied" in str(probe["error"])
+        assert backends.systemd_creds_available() is False
+
+        desc = backends.describe_platform_storage(
+            service="rootless-app",
+            os_secrets_dir=tmp_path / "os_secrets",
+            shared_vault_dir=tmp_path / "shared_vault",
+            systemd_creds_dir=creds_dir,
+        )
+        assert desc["systemd_creds_usable"] is False
+        assert "systemd-creds unusable" in str(desc["native_backend"])
+
+        vault = KeyringVault(
+            service="rootless-app",
+            os_secrets_dir=tmp_path / "os_secrets",
+            shared_vault_dir=tmp_path / "shared_vault",
+            systemd_creds_dir=creds_dir,
+            use_os_native=False,
+            use_systemd_creds=True,
+            use_shared_vault=False,
+        )
+        res = vault.set("SERVICE_KEY", "secret-val", share_globally=False)
+        assert res.ok is False
+        assert res.error is not None
+        assert "Permission denied" in res.error or ".master.key" in res.error
+        assert not (tmp_path / "os_secrets" / ".master.key").exists()
+
+    # Case B: systemd 256 unprivileged (uid=1000) -> auto passes --user, probe usable=True, roundtrip works
+    seen_cmds: list[list[str]] = []
+    blobs: dict[str, str] = {}
+
+    def fake_run_256(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        proc = MagicMock()
+        if "--version" in cmd:
+            proc.returncode = 0
+            proc.stdout = "systemd 256 (256.7)"
+            proc.stderr = ""
+        elif "encrypt" in cmd:
+            name_arg = next(c for c in cmd if c.startswith("--name=")).split("=", 1)[1]
+            assert "--user" in cmd
+            blobs[name_arg] = kwargs["input"]
+            if cmd[-1] != "-":
+                Path(cmd[-1]).write_bytes(b"SYSTEMD-USER-CRED")
+            proc.returncode = 0
+            proc.stdout = "ENCRYPTED"
+            proc.stderr = ""
+        elif "decrypt" in cmd:
+            name_arg = next(c for c in cmd if c.startswith("--name=")).split("=", 1)[1]
+            assert "--user" in cmd
+            proc.returncode = 0 if name_arg in blobs else 1
+            proc.stdout = blobs.get(name_arg, "")
+            proc.stderr = ""
+        return proc
+
+    with patch.object(backends.sys, "platform", "linux"), patch.object(
+        backends, "_is_unprivileged_user", return_value=True
+    ), patch.object(
+        backends.shutil, "which", side_effect=lambda name: "/usr/bin/systemd-creds" if name == "systemd-creds" else None
+    ), patch.object(backends.subprocess, "run", side_effect=fake_run_256):
+        probe = backends.probe_systemd_creds()
+        assert probe["usable"] is True
+        assert probe["user_mode"] is True
+        assert probe["version"] == 256
+
+        vault = KeyringVault(
+            service="rootless-app",
+            os_secrets_dir=tmp_path / "os_secrets",
+            shared_vault_dir=tmp_path / "shared_vault",
+            systemd_creds_dir=creds_dir,
+            use_os_native=False,
+            use_systemd_creds=True,
+            use_shared_vault=False,
+        )
+        res = vault.set("SERVICE_KEY", "secret-val", share_globally=False)
+        assert res.ok is True
+        assert res.backends == ("systemd-creds:auto",)
+        assert vault.get("SERVICE_KEY") == "secret-val"
+        assert not (tmp_path / "os_secrets" / ".master.key").exists()

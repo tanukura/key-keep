@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .aead import validate_key_name
+from .backends import probe_systemd_creds
 from .redaction import redact_text
 from .store import KeyringVault, SecretStore
 from .transport import DeliveryResult, resolve_secret_bundle
@@ -527,3 +528,86 @@ def mount_keys_to_kubernetes(
         )
     finally:
         secret_bundle.clear()
+
+
+def build_systemd_quadlet_secret_lines(
+    secret_mappings: Mapping[str, str],
+    *,
+    prefix: str = "",
+    mount_dir: str = "/run/secrets",
+    mode: int = 0o400,
+    secret_type: str = "mount",
+) -> list[str]:
+    """Generate Podman Quadlet ``[Container]`` ``Secret=`` unit lines without exposing secret values.
+
+    For example, a rootless systemd service unit can map ``SERVICE_TLS_KEY`` synced into
+    Podman secrets (via ``sync_container_engine_secrets``) directly to
+    ``Secret=service_tls_key,type=mount,target=/run/secrets/tls.key,mode=0400``.
+    """
+    clean_mode = f"{int(mode):04o}"
+    base_dir = mount_dir.rstrip("/") or "/run/secrets"
+    lines: list[str] = []
+    for key, target_spec in secret_mappings.items():
+        clean_key = validate_key_name(key)
+        podman_name = f"{prefix}{clean_key}".lower()
+        if secret_type == "env":
+            env_name = target_spec.strip() or clean_key
+            lines.append(f"Secret={podman_name},type=env,target={env_name}")
+        else:
+            raw_target = target_spec.strip() or clean_key
+            target_path = raw_target if raw_target.startswith("/") else f"{base_dir}/{raw_target}"
+            lines.append(
+                f"Secret={podman_name},type=mount,target={target_path},mode={clean_mode}"
+            )
+    return lines
+
+
+def verify_rootless_service_ready(
+    store: KeyringVault | None = None,
+    *,
+    service: str = "savage-keys",
+    systemd_creds_with_key: str = "auto",
+) -> dict[str, object]:
+    """Check whether the current service user can store/read credentials strictly.
+
+    Evaluates ``systemd-creds`` encryptability (including ``--user`` on systemd >= 256),
+    ``cryptography`` AEAD readiness, co-located ``.master.key`` posture, and tmpfs availability.
+    """
+    vault = store or KeyringVault(service=service)
+    desc = vault.describe()
+    probe = probe_systemd_creds(with_key=systemd_creds_with_key)
+    has_env_master = bool((os.environ.get("SAVAGE_VAULT_MASTER_KEY") or "").strip())
+    vetted_ok = bool(desc.get("vetted_aead"))
+    strict_flags_ok = (not bool(vault.allow_master_key_file)) and bool(vault.require_vetted_aead)
+    native_desc = str(desc.get("native_backend") or "")
+    has_os_native_keyring = bool(vault.use_os_native) and any(
+        tag in native_desc
+        for tag in ("Windows Credential Manager", "macOS Keychain", "Linux SecretService")
+    )
+    storage_ready = bool(probe.get("usable")) or has_env_master or has_os_native_keyring
+    notes: list[str] = []
+    if not vetted_ok:
+        notes.append("Install cryptography>=41 so ChaCha20-Poly1305 AEAD is available.")
+    if not storage_ready:
+        sc_err = probe.get("error") or "systemd-creds unusable"
+        notes.append(
+            f"No encrypted key-root for this user ({sc_err}); upgrade systemd >= 256 for "
+            "rootless `systemd-creds --user`, use an OS keyring session, or set "
+            "SAVAGE_VAULT_MASTER_KEY outside the vault directory."
+        )
+    if vault.allow_master_key_file:
+        notes.append("Pass --no-master-key-file to disable co-located .master.key fallback.")
+    if not vault.require_vetted_aead:
+        notes.append("Pass --require-vetted-aead to enforce ChaCha20-Poly1305.")
+
+    return {
+        "service": vault.service,
+        "ready": bool(vetted_ok and storage_ready and strict_flags_ok),
+        "strict_flags": strict_flags_ok,
+        "vetted_aead_available": vetted_ok,
+        "systemd_creds": probe,
+        "env_master_key_present": has_env_master,
+        "tmpfs_staging_dir": str(find_tmpfs_staging_dir() or ""),
+        "threat_model": desc.get("threat_model"),
+        "notes": notes,
+    }

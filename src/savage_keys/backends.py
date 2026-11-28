@@ -263,15 +263,95 @@ def linux_secret_delete(service: str, key: str) -> bool:
     return proc.returncode == 0
 
 
+def _systemd_version(sc_bin: str) -> int | None:
+    try:
+        proc = subprocess.run(
+            [sc_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        m = re.search(r"systemd\s+(\d+)", (proc.stdout or "") + "\n" + (proc.stderr or ""))
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return None
+
+
+def _is_unprivileged_user() -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return bool(geteuid is not None and geteuid() != 0)
+
+
+def probe_systemd_creds(*, with_key: str = "auto") -> dict[str, object]:
+    """Probe whether `systemd-creds` is both present AND able to encrypt for this UID."""
+    sc_bin = shutil.which("systemd-creds")
+    if not sys.platform.startswith("linux") or not sc_bin:
+        return {
+            "available": False,
+            "usable": False,
+            "version": None,
+            "user_mode": False,
+            "error": None,
+        }
+    ver = _systemd_version(sc_bin)
+    unprivileged = _is_unprivileged_user()
+    supports_user_flag = bool(ver is not None and ver >= 256)
+    use_user = unprivileged and supports_user_flag
+
+    cmd = [sc_bin, "encrypt", "--name=savage-keys-probe", f"--with-key={with_key}"]
+    if use_user:
+        cmd.append("--user")
+    cmd.extend(["-", "-"])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="probe",
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return {
+                "available": True,
+                "usable": True,
+                "version": ver,
+                "user_mode": use_user,
+                "error": None,
+            }
+        err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        if unprivileged and not supports_user_flag and "permission denied" in err_msg.lower():
+            err_msg += " (--user credentials require systemd >= 256 for unprivileged users)"
+        return {
+            "available": True,
+            "usable": False,
+            "version": ver,
+            "user_mode": use_user,
+            "error": err_msg,
+        }
+    except Exception as exc:
+        return {
+            "available": True,
+            "usable": False,
+            "version": ver,
+            "user_mode": use_user,
+            "error": str(exc),
+        }
+
+
 def describe_platform_storage(
     service: str = "savage-keys",
     os_secrets_dir: Path | None = None,
     shared_vault_dir: Path | None = None,
     systemd_creds_dir: Path | None = None,
 ) -> dict[str, object]:
-    """Describe active OS credential backends, AEAD cipher, KDF, and security posture."""
+    """Describe active OS credential backends, live `systemd-creds` usability, AEAD & posture."""
     cipher = active_cipher_info()
-    sc_bin = shutil.which("systemd-creds")
+    sc_probe = probe_systemd_creds()
     warnings: list[str] = []
 
     if sys.platform == "win32":
@@ -282,32 +362,43 @@ def describe_platform_storage(
         has_ss = bool(shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
         if has_ss:
             native = "Linux SecretService (secret-tool)"
-        elif sc_bin:
-            native = "Linux systemd-creds (TPM2/host encrypted credentials)"
+        elif sc_probe["usable"]:
+            mode_note = "--user TPM2/host" if sc_probe["user_mode"] else "system TPM2/host"
+            native = f"Linux systemd-creds ({mode_note})"
+        elif sc_probe["available"]:
+            native = f"Linux AEAD Vault (systemd-creds unusable: {sc_probe['error']})"
+            warnings.append(f"systemd-creds present but cannot encrypt for this user: {sc_probe['error']}")
         else:
-            native = "Linux headless AEAD Vault (.master.key fallback)"
-            if not (os.environ.get("SAVAGE_VAULT_MASTER_KEY") or "").strip():
-                warnings.append(
-                    "Headless Linux without SecretService or systemd-creds uses co-located .master.key; "
-                    "consider systemd-creds (TPM2/host binding) or SAVAGE_VAULT_MASTER_KEY."
-                )
+            native = "Linux headless AEAD Vault (requires SAVAGE_VAULT_MASTER_KEY unless .master.key allowed)"
 
     if not cipher["vetted_aead"]:
         warnings.append(
-            "Using pure-stdlib hmac-sha256-ctr AEAD fallback; install `savage-keys[crypto]` for ChaCha20-Poly1305."
+            "cryptography not installed: strict mode rejects writes/reads of ChaCha20-Poly1305 entries; install `savage-keys[crypto]`."
         )
+
+    geteuid = getattr(os, "geteuid", None)
+    uid_val = int(geteuid()) if geteuid is not None else None
 
     return {
         "platform": sys.platform,
+        "uid": uid_val,
         "service": service,
         "native_backend": native,
         "aead": cipher["aead"],
         "vetted_aead": cipher["vetted_aead"],
         "kdf": cipher["kdf"],
-        "systemd_creds_available": bool(sc_bin),
+        "systemd_creds_available": bool(sc_probe["available"]),
+        "systemd_creds_usable": bool(sc_probe["usable"]),
+        "systemd_creds_version": sc_probe["version"],
+        "systemd_creds_user_mode": bool(sc_probe["user_mode"]),
+        "systemd_creds_error": sc_probe["error"],
         "systemd_creds_dir": str(systemd_creds_dir or default_systemd_creds_dir(service)),
         "os_secrets_dir": str(os_secrets_dir or default_os_secrets_dir(service)),
         "shared_vault_dir": str(shared_vault_dir or default_shared_vault_dir()),
+        "threat_model": (
+            "At-rest encryption protects against disk/snapshot/backup theft and cross-user reads. "
+            "Same-UID processes can decrypt stored credentials; isolate services with separate OS users or systemd LoadCredentialEncrypted=."
+        ),
         "warnings": warnings,
     }
 
@@ -332,8 +423,52 @@ def _systemd_cred_slug(service: str, key: str) -> str:
 
 
 def systemd_creds_available() -> bool:
-    """Return True when systemd's `systemd-creds` binary is present (typically Linux)."""
-    return sys.platform.startswith("linux") and bool(shutil.which("systemd-creds"))
+    """Return True when `systemd-creds` is both present and usable for the current user."""
+    return bool(probe_systemd_creds()["usable"])
+
+
+def systemd_creds_set_with_error(
+    service: str,
+    key: str,
+    value: str,
+    *,
+    creds_dir: Path | None = None,
+    with_key: str = "auto",
+) -> tuple[bool, str | None]:
+    """Encrypt ``value`` with `systemd-creds`, automatically passing ``--user`` on systemd >= 256 when unprivileged."""
+    sc_bin = shutil.which("systemd-creds")
+    if not sys.platform.startswith("linux") or not sc_bin:
+        return False, "systemd-creds unavailable on this platform"
+
+    ver = _systemd_version(sc_bin)
+    unprivileged = _is_unprivileged_user()
+    if unprivileged and (ver is None or ver < 256):
+        return (
+            False,
+            f"systemd-creds unprivileged `--user` requires systemd >= 256 (detected {ver or 'unknown'})",
+        )
+
+    target_dir = creds_dir or default_systemd_creds_dir(service)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    slug = _systemd_cred_slug(service, key)
+    out_file = target_dir / f"{slug}.cred"
+    tmp_file = target_dir / f"{slug}.cred.tmp"
+    cmd = [sc_bin, "encrypt", f"--name={slug}", f"--with-key={with_key}"]
+    if unprivileged:
+        cmd.append("--user")
+    cmd.extend(["-", str(tmp_file)])
+
+    proc = subprocess.run(cmd, input=value, capture_output=True, text=True, timeout=10.0, check=False)
+    if proc.returncode != 0:
+        tmp_file.unlink(missing_ok=True)
+        err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        return False, f"systemd-creds encrypt failed: {err}"
+    try:
+        os.chmod(tmp_file, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_file, out_file)
+    return True, None
 
 
 def systemd_creds_set(
@@ -344,33 +479,14 @@ def systemd_creds_set(
     creds_dir: Path | None = None,
     with_key: str = "auto",
 ) -> bool:
-    """Encrypt ``value`` using `systemd-creds` bound to machine/TPM (`with_key`)."""
-    sc_bin = shutil.which("systemd-creds")
-    if not sys.platform.startswith("linux") or not sc_bin:
-        return False
-    target_dir = creds_dir or default_systemd_creds_dir(service)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    slug = _systemd_cred_slug(service, key)
-    out_file = target_dir / f"{slug}.cred"
-    tmp_file = target_dir / f"{slug}.cred.tmp"
-    cmd = [
-        sc_bin,
-        "encrypt",
-        f"--name={slug}",
-        f"--with-key={with_key}",
-        "-",
-        str(tmp_file),
-    ]
-    proc = subprocess.run(cmd, input=value, capture_output=True, text=True, timeout=10.0, check=False)
-    if proc.returncode != 0:
-        tmp_file.unlink(missing_ok=True)
-        return False
-    try:
-        os.chmod(tmp_file, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp_file, out_file)
-    return True
+    ok, _ = systemd_creds_set_with_error(
+        service,
+        key,
+        value,
+        creds_dir=creds_dir,
+        with_key=with_key,
+    )
+    return ok
 
 
 def systemd_creds_get(
@@ -388,13 +504,14 @@ def systemd_creds_get(
     cred_file = target_dir / f"{slug}.cred"
     if not cred_file.is_file():
         return None
-    proc = subprocess.run(
-        [sc_bin, "decrypt", f"--name={slug}", str(cred_file), "-"],
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=False,
-    )
+
+    cmd = [sc_bin, "decrypt", f"--name={slug}"]
+    ver = _systemd_version(sc_bin)
+    if _is_unprivileged_user() and ver is not None and ver >= 256:
+        cmd.append("--user")
+    cmd.extend([str(cred_file), "-"])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, check=False)
     if proc.returncode != 0:
         return None
     val = proc.stdout.rstrip("\r\n")

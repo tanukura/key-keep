@@ -19,6 +19,8 @@ MUTATING_ACTIONS = frozenset(
         "exec",
         "delete_key",
         "rotate_key",
+        "reveal_bank_details",
+        "reveal_pii",
     }
 )
 

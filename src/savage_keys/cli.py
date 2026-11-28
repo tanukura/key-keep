@@ -10,13 +10,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .aead import VaultError
 from .containers import (
+    build_systemd_quadlet_secret_lines,
     mount_keys_to_container,
     mount_keys_to_kubernetes,
+    verify_rootless_service_ready,
 )
-from .governance import authorize_ai_credential_use
+from .governance import GovernanceViolationError, authorize_ai_credential_use
 from .manifest import KeyManifest
 from .metadata import CredentialPolicyStore
+from .profiles import BankAccountRecord, BankAddress, FinancialVault, PIIProfileRecord
 from .store import DEFAULT_SERVICE, KeyringVault
 from .transport import (
     deliver_via_https,
@@ -60,20 +64,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip OS native credential manager and use systemd-creds / AEAD vault directly",
     )
-    parser.add_argument(
+    env_grp = parser.add_mutually_exclusive_group()
+    env_grp.add_argument(
         "--allow-env",
+        dest="allow_env",
         action="store_true",
-        help="Allow process environment variables as a fallback lookup source",
+        default=None,
+        help="Allow process environment variables as a vault_first fallback lookup source",
     )
-    parser.add_argument(
+    env_grp.add_argument(
+        "--no-env",
+        dest="allow_env",
+        action="store_false",
+        help="Disable process environment variable fallback even in CI environments",
+    )
+
+    mk_grp = parser.add_mutually_exclusive_group()
+    mk_grp.add_argument(
         "--no-master-key-file",
-        action="store_true",
-        help="Refuse co-located .master.key fallback (require env master key, OS keyring, or systemd-creds)",
+        dest="allow_master_key_file",
+        action="store_false",
+        default=False,
+        help="Refuse co-located .master.key fallback (default)",
     )
-    parser.add_argument(
-        "--require-vetted-aead",
+    mk_grp.add_argument(
+        "--allow-master-key-file",
+        dest="allow_master_key_file",
         action="store_true",
-        help="Require ChaCha20-Poly1305 via `cryptography` (fail instead of stdlib fallback)",
+        help="Allow co-located .master.key fallback for unprivileged local dev only",
+    )
+
+    aead_grp = parser.add_mutually_exclusive_group()
+    aead_grp.add_argument(
+        "--require-vetted-aead",
+        dest="require_vetted_aead",
+        action="store_true",
+        default=True,
+        help="Require ChaCha20-Poly1305 via `cryptography` (default)",
+    )
+    aead_grp.add_argument(
+        "--allow-stdlib-aead",
+        dest="require_vetted_aead",
+        action="store_false",
+        help="Permit stdlib HMAC/SHA-256 fallback if `cryptography` is absent",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -183,6 +216,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_k8s.add_argument("--context", default=None)
     p_k8s.add_argument("--dry-run", action="store_true")
 
+    sub.add_parser(
+        "service-ready",
+        help="Verify rootless systemd-creds / Podman / ChaCha20-Poly1305 readiness for the active user",
+    )
+    p_quad = sub.add_parser(
+        "quadlet-secrets",
+        help="Emit Podman Quadlet Secret= lines (key=target_path pairs, no secret values)",
+    )
+    p_quad.add_argument("--map", dest="mappings", action="append", required=True, help="KEY=/container/path")
+    p_quad.add_argument("--prefix", default="")
+    p_quad.add_argument("--mode", default="0400")
+
+    p_bank = sub.add_parser(
+        "bank",
+        help="Store & inspect encrypted bank account details (ACH/Wire routing, account, bank name/address, SWIFT/BIC)",
+    )
+    bank_sub = p_bank.add_subparsers(dest="bank_command", required=True)
+    p_bank_set = bank_sub.add_parser("set", help="Store encrypted bank account via hidden prompt or --stdin JSON")
+    p_bank_set.add_argument("account_id")
+    p_bank_set.add_argument("--label", default="")
+    p_bank_set.add_argument("--type", dest="institution_type", default="bank")
+    p_bank_set.add_argument("--currency", default="USD")
+    p_bank_set.add_argument("--stdin", action="store_true", help="Read JSON bank payload from stdin")
+    p_bank_set.add_argument("--share", action="store_true", help="Also mirror into shared vault")
+
+    bank_sub.add_parser("list", help="List stored bank accounts (masked summaries only; never open-text)")
+
+    p_bank_show = bank_sub.add_parser("show", help="Show masked summary for a bank account")
+    p_bank_show.add_argument("account_id")
+    p_bank_show.add_argument("--reveal", action="store_true", help="Decrypt open-text fields (requires --human-approved)")
+    p_bank_show.add_argument("--human-approved", action="store_true", help="Confirm explicit human authorization")
+
+    p_bank_del = bank_sub.add_parser("delete", help="Delete an encrypted bank account")
+    p_bank_del.add_argument("account_id")
+
+    p_pii = sub.add_parser(
+        "pii",
+        help="Store & inspect encrypted owner/business PII profiles (masked by default)",
+    )
+    pii_sub = p_pii.add_subparsers(dest="pii_command", required=True)
+    p_pii_set = pii_sub.add_parser("set", help="Store encrypted PII profile via hidden prompt or --stdin JSON")
+    p_pii_set.add_argument("profile_id")
+    p_pii_set.add_argument("--type", dest="profile_type", choices=("individual", "business"), default="individual")
+    p_pii_set.add_argument("--stdin", action="store_true", help="Read JSON PII payload from stdin")
+    p_pii_set.add_argument("--share", action="store_true", help="Also mirror into shared vault")
+
+    pii_sub.add_parser("list", help="List stored PII profiles (masked summaries only; never open-text)")
+
+    p_pii_show = pii_sub.add_parser("show", help="Show masked summary for a PII profile")
+    p_pii_show.add_argument("profile_id")
+    p_pii_show.add_argument("--reveal", action="store_true", help="Decrypt open-text fields (requires --human-approved)")
+    p_pii_show.add_argument("--human-approved", action="store_true", help="Confirm explicit human authorization")
+
+    p_pii_del = pii_sub.add_parser("delete", help="Delete an encrypted PII profile")
+    p_pii_del.add_argument("profile_id")
+
     return parser
 
 
@@ -193,12 +282,33 @@ def main(argv: list[str] | None = None) -> int:
         service=args.service,
         use_os_native=not args.no_native,
         allow_env=args.allow_env,
-        allow_master_key_file=not args.no_master_key_file,
+        allow_master_key_file=args.allow_master_key_file,
         require_vetted_aead=args.require_vetted_aead,
     )
 
     if args.command == "backends":
         _emit_json(vault.describe())
+        return 0
+
+    if args.command == "service-ready":
+        status = verify_rootless_service_ready(store=vault)
+        _emit_json(status)
+        return 0 if status["ready"] else 1
+
+    if args.command == "quadlet-secrets":
+        mapping: dict[str, str] = {}
+        for item in args.mappings:
+            if "=" not in item:
+                _emit_json({"ok": False, "error": f"Invalid --map '{item}'; expected KEY=/target/path"})
+                return 2
+            k, v = item.split("=", 1)
+            mapping[k.strip()] = v.strip()
+        lines = build_systemd_quadlet_secret_lines(
+            mapping,
+            prefix=args.prefix,
+            mode=int(args.mode, 8),
+        )
+        print("\n".join(lines))
         return 0
 
     if args.command == "list":
@@ -207,7 +317,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         keys = _resolve_keys_list(args.keys, args.manifest)
-        report = check_keys(keys, store=vault)
+        try:
+            report = check_keys(keys, store=vault)
+        except VaultError as exc:
+            _emit_json({"ok": False, "error": str(exc), "error_type": type(exc).__name__})
+            return 2
         _emit_json(
             {
                 "all_present": report.all_present,
@@ -432,6 +546,135 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 0 if res.ok else (res.status_code or 1)
+
+    if args.command == "bank":
+        fv = FinancialVault(vault)
+        if args.bank_command == "set":
+            if args.stdin:
+                raw_payload = json.loads(sys.stdin.read() or "{}")
+                if not isinstance(raw_payload, dict):
+                    _emit_json({"ok": False, "error": "Expected JSON object on stdin"})
+                    return 2
+                raw_payload.setdefault("account_id", args.account_id)
+                if args.label:
+                    raw_payload.setdefault("account_label", args.label)
+                if args.institution_type:
+                    raw_payload.setdefault("institution_type", args.institution_type)
+                if args.currency:
+                    raw_payload.setdefault("currency", args.currency)
+                rec = BankAccountRecord.from_dict(raw_payload)
+            else:
+                bank_name = getpass.getpass("Bank name (hidden): ")
+                addr_line1 = getpass.getpass("Bank address line 1 (hidden): ")
+                addr_city = getpass.getpass("Bank city (hidden): ")
+                addr_state = getpass.getpass("Bank state/region (hidden): ")
+                addr_zip = getpass.getpass("Bank postal code (hidden): ")
+                ach = getpass.getpass("ACH routing number (9 digits, hidden, optional): ")
+                wire = getpass.getpass("Wire routing number (9 digits, hidden, optional): ")
+                acct_num = getpass.getpass("Bank account number (hidden): ")
+                swift = getpass.getpass("SWIFT/BIC code (hidden, optional): ")
+                holder = getpass.getpass("Account holder name (hidden, optional): ")
+                rec = BankAccountRecord(
+                    account_id=args.account_id,
+                    account_label=args.label or args.account_id,
+                    institution_type=args.institution_type,
+                    bank_name=bank_name,
+                    bank_address=BankAddress(
+                        line1=addr_line1,
+                        city=addr_city,
+                        state=addr_state,
+                        postal_code=addr_zip,
+                    ),
+                    ach_routing_number=ach or None,
+                    wire_routing_number=wire or None,
+                    account_number=acct_num,
+                    swift_bic=swift or None,
+                    account_holder_name=holder or None,
+                    currency=args.currency,
+                )
+            _emit_json(fv.set_bank_account(rec, share_globally=args.share))
+            return 0
+        if args.bank_command == "list":
+            _emit_json({"service": vault.service, "bank_accounts": fv.list_bank_accounts_masked()})
+            return 0
+        if args.bank_command == "show":
+            if args.reveal:
+                try:
+                    rec = fv.reveal_bank_account(
+                        args.account_id,
+                        human_approved=args.human_approved,
+                        bypass_ai_policy_for_human_cli=args.human_approved,
+                    )
+                except (GovernanceViolationError, KeyError) as exc:
+                    _emit_json({"ok": False, "error": str(exc)})
+                    return 1
+                _emit_json({"ok": True, "revealed": True, "account": rec.to_dict()})
+                return 0
+            summary = fv.get_bank_account_masked(args.account_id)
+            if summary is None:
+                _emit_json({"ok": False, "error": f"Bank account '{args.account_id}' not found"})
+                return 1
+            _emit_json({"ok": True, "revealed": False, "summary": summary})
+            return 0
+        if args.bank_command == "delete":
+            ok = fv.delete_bank_account(args.account_id)
+            _emit_json({"ok": ok, "account_id": args.account_id})
+            return 0 if ok else 1
+
+    if args.command == "pii":
+        fv = FinancialVault(vault)
+        if args.pii_command == "set":
+            if args.stdin:
+                raw_payload = json.loads(sys.stdin.read() or "{}")
+                if not isinstance(raw_payload, dict):
+                    _emit_json({"ok": False, "error": "Expected JSON object on stdin"})
+                    return 2
+                raw_payload.setdefault("profile_id", args.profile_id)
+                raw_payload.setdefault("profile_type", args.profile_type)
+                rec = PIIProfileRecord.from_dict(raw_payload)
+            else:
+                rec = PIIProfileRecord(
+                    profile_id=args.profile_id,
+                    profile_type=args.profile_type,
+                    full_legal_name=getpass.getpass("Full legal name (hidden, optional): ") or None,
+                    business_name=getpass.getpass("Business/LLC name (hidden, optional): ") or None,
+                    email=getpass.getpass("Email (hidden, optional): ") or None,
+                    phone=getpass.getpass("Phone (hidden, optional): ") or None,
+                    physical_address=getpass.getpass("Physical address (hidden, optional): ") or None,
+                    mailing_address=getpass.getpass("Mailing address (hidden, optional): ") or None,
+                    date_of_birth=getpass.getpass("Date of birth YYYY-MM-DD (hidden, optional): ") or None,
+                    ssn_or_ein=getpass.getpass("SSN or EIN (hidden, optional): ") or None,
+                    gov_id_type=getpass.getpass("Gov ID type (hidden, optional): ") or None,
+                    gov_id_number=getpass.getpass("Gov ID number (hidden, optional): ") or None,
+                )
+            _emit_json(fv.set_pii_profile(rec, share_globally=args.share))
+            return 0
+        if args.pii_command == "list":
+            _emit_json({"service": vault.service, "pii_profiles": fv.list_pii_profiles_masked()})
+            return 0
+        if args.pii_command == "show":
+            if args.reveal:
+                try:
+                    rec = fv.reveal_pii_profile(
+                        args.profile_id,
+                        human_approved=args.human_approved,
+                        bypass_ai_policy_for_human_cli=args.human_approved,
+                    )
+                except (GovernanceViolationError, KeyError) as exc:
+                    _emit_json({"ok": False, "error": str(exc)})
+                    return 1
+                _emit_json({"ok": True, "revealed": True, "profile": rec.to_dict()})
+                return 0
+            summary = fv.get_pii_profile_masked(args.profile_id)
+            if summary is None:
+                _emit_json({"ok": False, "error": f"PII profile '{args.profile_id}' not found"})
+                return 1
+            _emit_json({"ok": True, "revealed": False, "summary": summary})
+            return 0
+        if args.pii_command == "delete":
+            ok = fv.delete_pii_profile(args.profile_id)
+            _emit_json({"ok": ok, "profile_id": args.profile_id})
+            return 0 if ok else 1
 
     return 1
 
