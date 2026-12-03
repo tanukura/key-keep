@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "API-agnostic OS credential vault, AI governance, hosted secret transport, and project scaffolder."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Proprietary" }
+license = { text = "MIT" }
 authors = [{ name = "Tanukura" }]
 dependencies = []
 
